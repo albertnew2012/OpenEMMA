@@ -18,3 +18,8 @@ env/
 
 # Project specific
 gpt_results/
+# Local setup
+tmp/
+.venv/
+datasets/
+*_results/

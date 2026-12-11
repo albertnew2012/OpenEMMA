@@ -17,7 +17,7 @@ from scipy.integrate import cumulative_trapezoid
 import json
 from openemma.YOLO3D.inference import yolo3d_nuScenes
 from utils import EstimateCurvatureFromTrajectory, IntegrateCurvatureForPoints, OverlayTrajectory, WriteImageSequenceToVideo
-from transformers import MllamaForConditionalGeneration, AutoProcessor, Qwen2VLForConditionalGeneration, Qwen2_5_VLForConditionalGeneration, AutoTokenizer
+from transformers import MllamaForConditionalGeneration, AutoProcessor, Qwen2VLForConditionalGeneration, Qwen2_5_VLForConditionalGeneration, AutoTokenizer, AutoModelForImageTextToText
 from PIL import Image
 from qwen_vl_utils import process_vision_info
 from llava.model.builder import load_pretrained_model
@@ -26,7 +26,7 @@ from llava.utils import disable_torch_init
 from llava.mm_utils import tokenizer_image_token, process_images, get_model_name_from_path
 from llava.conversation import conv_templates
 
-client = OpenAI(api_key="[your-openai-api-key]")
+client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY", "[your-openai-api-key]"))
 
 OBS_LEN = 10
 FUT_LEN = 10
@@ -50,7 +50,7 @@ def getMessage(prompt, image=None, args=None):
     return message
 
 
-def vlm_inference(text=None, images=None, sys_message=None, processor=None, model=None, tokenizer=None, args=None):
+def vlm_inference(text=None, images=None, sys_message=None, processor=None, model=None, tokenizer=None, args=None, answer_prefix=""):
         if "llama" in args.model_path or "Llama" in args.model_path:
             image = Image.open(images).convert('RGB')
             message = getMessage(text, args=args)
@@ -69,7 +69,26 @@ def vlm_inference(text=None, images=None, sys_message=None, processor=None, mode
             if "llama" in args.model_path or "Llama" in args.model_path:
                 output_text = re.findall(r'<\|start_header_id\|>assistant<\|end_header_id\|>(.*?)<\|eot_id\|>', output_text, re.DOTALL)[0].strip()
             return output_text
-        
+
+        elif args.model_path == "qwen3.5":
+            message = [
+                {"role": "user", "content": [
+                    {"type": "image"},
+                    {"type": "text", "text": text}
+                ]}
+            ]
+            # Thinking off: the 128-token budget would otherwise be spent before the answer.
+            prompt = processor.apply_chat_template(message, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+            # answer_prefix pre-fills the start of the reply (e.g. "[" so the plan starts with numbers).
+            prompt += answer_prefix
+            image = Image.open(images).convert('RGB')
+            inputs = processor(text=[prompt], images=[image], return_tensors="pt").to(model.device)
+            generated_ids = model.generate(**inputs, max_new_tokens=128, do_sample=False)
+            output_text = processor.batch_decode(
+                generated_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True, clean_up_tokenization_spaces=False
+            )
+            return answer_prefix + output_text[0]
+
         elif "qwen" in args.model_path or "Qwen" in args.model_path:
             message = getMessage(text, image=images, args=args)
             text = processor.apply_chat_template(
@@ -232,8 +251,13 @@ def GenerateMotion(obs_images, obs_waypoints, obs_velocities, obs_curvatures, gi
         prompt = f"""These are frames from a video taken by a camera mounted in the front of a car. The images are taken at a 0.5 second interval. 
         The 5 second historical velocities and curvatures of the ego car are {obs_speed_curvature_str}. 
         Infer the association between these numbers and the image sequence. Generate the predicted future speeds and curvatures in the format [speed_1, curvature_1], [speed_2, curvature_2],..., [speed_10, curvature_10]. Write the raw text not markdown or latex. Future speeds and curvatures:"""
+    answer_prefix = ""
+    if args.model_path == "qwen3.5":
+        # Qwen3.5 otherwise writes an analysis first and hits the 128-token cap before any numbers.
+        prompt += " Reply with only the 10 pairs."
+        answer_prefix = "["
     for rho in range(3):
-        result = vlm_inference(text=prompt, images=obs_images, sys_message=sys_message, processor=processor, model=model, tokenizer=tokenizer, args=args)
+        result = vlm_inference(text=prompt, images=obs_images, sys_message=sys_message, processor=processor, model=model, tokenizer=tokenizer, args=args, answer_prefix=answer_prefix)
         if not "unable" in result and not "sorry" in result and "[" in result:
             break
     return result, scene_description, object_description, intent_description
@@ -241,10 +265,13 @@ def GenerateMotion(obs_images, obs_waypoints, obs_velocities, obs_curvatures, gi
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-path", type=str, default="gpt")
+    parser.add_argument("--model-dir", type=str, default="Qwen/Qwen3.5-4B", help="weights for --model-path qwen3.5 (HF id or local dir)")
     parser.add_argument("--plot", type=bool, default=True)
     parser.add_argument("--dataroot", type=str, default='datasets/NuScenes')
     parser.add_argument("--version", type=str, default='v1.0-mini')
     parser.add_argument("--method", type=str, default='openemma')
+    parser.add_argument("--scenes", type=str, default="scene-0103,scene-1077", help="comma-separated scene names (README demo also shows scene-0061)")
+    parser.add_argument("--yolo3d", action="store_true", help="draw YOLO3D boxes for local models too (the gpt path always draws them)")
     args = parser.parse_args()
 
     print(f"{args.model_path}")
@@ -254,8 +281,16 @@ if __name__ == '__main__':
     tokenizer = None
     qwen25_loaded = False
     try:
+        if args.model_path == "qwen3.5":
+            model = AutoModelForImageTextToText.from_pretrained(
+                args.model_dir,
+                dtype=torch.bfloat16,
+                device_map="auto"
+            )
+            processor = AutoProcessor.from_pretrained(args.model_dir)
+            print(f"Loaded Qwen3.5 from {args.model_dir}")
         # 优先本地加载Qwen2.5-VL-3B-Instruct，并优选flash attention
-        if "qwen" in args.model_path or "Qwen" in args.model_path:
+        elif "qwen" in args.model_path or "Qwen" in args.model_path:
             try:
                 model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
                     "/root/OpenEMMA/models/Qwen2.5-VL-3B-Instruct",
@@ -314,7 +349,7 @@ if __name__ == '__main__':
         name = scene['name']
         description = scene['description']
 
-        if not name in ["scene-0103", "scene-1077"]:
+        if not name in args.scenes.split(","):
             continue
 
         # Get all image and pose in this scene
@@ -413,6 +448,8 @@ if __name__ == '__main__':
             else:
                 with open(os.path.join(curr_image), "rb") as image_file:
                     img = cv2.imdecode(np.frombuffer(image_file.read(), dtype=np.uint8), cv2.IMREAD_COLOR)
+                if args.yolo3d:
+                    img = yolo3d_nuScenes(img, calib=obs_camera_params[-1])[0]
 
             for rho in range(3):
                 # Assemble the prompt.

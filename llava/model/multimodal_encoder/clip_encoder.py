@@ -17,7 +17,12 @@ class CLIPVisionTower(nn.Module):
         if not delay_load:
             self.load_model()
         elif getattr(args, 'unfreeze_mm_vision_tower', False):
-            self.load_model()
+            # The checkpoint carries the fine-tuned tower weights, so build the module from its config and let
+            # the outer from_pretrained fill them (transformers 5 forbids from_pretrained inside that call).
+            self.image_processor = CLIPImageProcessor.from_pretrained(self.vision_tower_name)
+            self.vision_tower = CLIPVisionModel(CLIPVisionConfig.from_pretrained(self.vision_tower_name))
+            self.vision_tower.requires_grad_(False)
+            self.is_loaded = True
         else:
             self.cfg_only = CLIPVisionConfig.from_pretrained(self.vision_tower_name)
 
